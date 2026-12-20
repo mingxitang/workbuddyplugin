@@ -1,0 +1,33 @@
+{
+  "name": "@mingxitang/opencode-workbuddy-auth",
+  "version": "0.2.78",
+  "description": "WorkBuddy provider plugin with clean API Key (Bearer + plain JSON) mode, synced daily from magpie-community/plugins",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "scripts": {
+    "test": "node --test api-key.test.mjs",
+    "sync": "node scripts/sync-upstream.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "api-key.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "README.md",
+    "REFUSED.md"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "workbuddy",
+    "codebuddy"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mingxitang/workbuddyplugin.git"
+  }
+}
