@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { afterEach, describe, test } from "node:test"
-import { WorkBuddyAIAuthPlugin, WorkBuddyAuthPlugin } from "./opencode.mjs"
+import { WorkBuddyAIAPIAuthPlugin, WorkBuddyAPIAuthPlugin } from "./opencode.mjs"
 import opencode2Default from "./opencode2.mjs"
 
 const realFetch = globalThis.fetch
@@ -25,9 +25,10 @@ function recordFetch(responder) {
   return calls
 }
 
-const SSE_OK = () => new Response('data: {"choices":[{"delta":{"content":"ok","tool_calls":[]}}]}\n\ndata: [DONE]\n\n', {
-  headers: { "content-type": "text/event-stream" },
-})
+const SSE_OK = () =>
+  new Response('data: {"choices":[{"delta":{"content":"ok","tool_calls":[]}}]}\n\ndata: [DONE]\n\n', {
+    headers: { "content-type": "text/event-stream" },
+  })
 
 const CONFIG_OK = () =>
   Response.json({
@@ -41,23 +42,44 @@ const CONFIG_OK = () =>
     },
   })
 
-describe("WorkBuddy clean API key wrapper", () => {
-  for (const [plugin, site, endpoint] of [
-    [WorkBuddyAuthPlugin, "workbuddy", "https://copilot.tencent.com"],
-    [WorkBuddyAIAuthPlugin, "workbuddy-ai", "https://www.workbuddy.ai"],
+describe("WorkBuddy independent API providers", () => {
+  for (const [plugin, id, name, upstreamId, endpoint] of [
+    [WorkBuddyAPIAuthPlugin, "workbuddy-api", "WorkBuddy (API)", "workbuddy", "https://copilot.tencent.com"],
+    [WorkBuddyAIAPIAuthPlugin, "workbuddy-ai-api", "WorkBuddy AI (API)", "workbuddy-ai", "https://www.workbuddy.ai"],
   ]) {
-    test(`${site}: prioritizes API key method and strips speech models from config`, async () => {
+    test(`${id}: registers independent provider without touching upstream ${upstreamId} and omits usage/checkin/speech`, async () => {
       const hooks = await plugin({ client: {} })
-      assert.equal(hooks.auth.methods[0].type, "api")
+      assert.equal(hooks.provider.id, id)
+      assert.equal(hooks.auth.provider, id)
+      assert.deepEqual(hooks.auth.methods.map((m) => m.type), ["api"])
+      assert.equal(hooks.auth.usage, undefined)
+      assert.equal(hooks.auth.checkin, undefined)
+      assert.equal(hooks.auth.refresh, undefined)
+      assert.equal(hooks.auth.import, undefined)
 
-      const cfg = { provider: {} }
+      const cfg = { provider: { [upstreamId]: { name: "Existing Upstream", models: { keep: { name: "Keep" } } } } }
       await hooks.config(cfg)
-      assert.equal(cfg.provider[site].api, `${endpoint}/v2`)
-      assert.equal("workbuddy-tts" in cfg.provider[site].models, false)
-      assert.equal("workbuddy-transcribe" in cfg.provider[site].models, false)
+      assert.equal(cfg.provider[upstreamId].name, "Existing Upstream")
+      assert.ok(cfg.provider[upstreamId].models.keep)
+
+      assert.equal(cfg.provider[id].name, name)
+      assert.equal(cfg.provider[id].api, `${endpoint}/v2`)
+      assert.equal("workbuddy-tts" in cfg.provider[id].models, false)
+      assert.equal("workbuddy-transcribe" in cfg.provider[id].models, false)
     })
 
-    test(`${site}: chat sends plain JSON and only Authorization: Bearer with built-in endpoint`, async () => {
+    test(`${id}: chat.headers maps ${id} session header through upstream`, async () => {
+      const hooks = await plugin({ client: {} })
+      const output = { headers: {} }
+      await hooks["chat.headers"]({ model: { providerID: id }, sessionID: "sess-123" }, output)
+      assert.equal(Object.values(output.headers).includes("sess-123"), true)
+
+      const other = { headers: {} }
+      await hooks["chat.headers"]({ model: { providerID: upstreamId }, sessionID: "sess-999" }, other)
+      assert.deepEqual(other.headers, {})
+    })
+
+    test(`${id}: chat sends plain JSON and only Authorization: Bearer with built-in endpoint`, async () => {
       const key = "my-custom-key-12345"
       const calls = recordFetch((url) => (url.endsWith("/v3/config") ? CONFIG_OK() : SSE_OK()))
       const hooks = await plugin({ client: {} })
@@ -93,11 +115,11 @@ describe("WorkBuddy clean API key wrapper", () => {
       assert.equal(sseText.includes('"content":"ok"'), true)
     })
 
-    test(`${site}: any API key prefix fetches /v3/config with pure Bearer header and omits speech models`, async () => {
+    test(`${id}: any API key prefix fetches /v3/config with pure Bearer header and assigns providerID=${id}`, async () => {
       const key = "non-ck-prefix-token-999"
       const calls = recordFetch(() => CONFIG_OK())
       const hooks = await plugin({ client: {} })
-      const models = await hooks.provider.models({ id: site, models: {} }, { auth: { type: "api", key } })
+      const models = await hooks.provider.models({ id, models: {} }, { auth: { type: "api", key } })
 
       assert.equal(calls.length, 1)
       assert.equal(calls[0].url, `${endpoint}/v3/config`)
@@ -106,22 +128,27 @@ describe("WorkBuddy clean API key wrapper", () => {
       assert.equal(calls[0].headers.has("x-user-id"), false)
       assert.equal(calls[0].headers.has("user-agent"), false)
 
-      assert.ok(models["glm-5.3"])
-      assert.ok(models["deepseek-v4.1-flash"])
+      assert.equal(models["glm-5.3"].providerID, id)
+      assert.equal(models["deepseek-v4.1-flash"].providerID, id)
       assert.equal("workbuddy-tts" in models, false)
       assert.equal("workbuddy-transcribe" in models, false)
     })
 
-    test(`${site}: usage and checkin are not taken over (no outbound requests)`, async () => {
-      const calls = recordFetch(() => new Response("should not be called", { status: 500 }))
-      const hooks = await plugin({ client: {} })
-
-      const usage = await hooks.auth.usage(async () => ({ type: "api", key: "any-key" }))
-      const checkin = await hooks.auth.checkin(async () => ({ type: "api", key: "any-key" }))
-
-      assert.equal(calls.length, 0)
-      assert.ok(usage.error)
-      assert.equal(checkin.outcome, "ineligible")
+    test(`${id}: magpie.option lookup is remapped to ${id}`, async () => {
+      const seenIds = []
+      const hooks = await plugin({
+        client: {},
+        magpie: {
+          option(pid, key) {
+            seenIds.push([pid, key])
+            return false
+          },
+        },
+      })
+      recordFetch(() => CONFIG_OK())
+      await hooks.provider.models({ id, models: {} }, { auth: { type: "api", key: "k1" } })
+      assert.equal(seenIds.some(([pid]) => pid === id), true)
+      assert.equal(seenIds.some(([pid]) => pid === upstreamId), false)
     })
   }
 
@@ -129,7 +156,7 @@ describe("WorkBuddy clean API key wrapper", () => {
     process.env.WORKBUDDY_KEEP_UA = "1"
     const key = "ua-test-key"
     const calls = recordFetch((url) => (url.endsWith("/v3/config") ? CONFIG_OK() : SSE_OK()))
-    const hooks = await WorkBuddyAuthPlugin({ client: {} })
+    const hooks = await WorkBuddyAPIAuthPlugin({ client: {} })
     const opts = await hooks.auth.loader(async () => ({ type: "api", key }))
 
     await opts.fetch("https://copilot.tencent.com/v2/chat/completions", {
@@ -141,28 +168,6 @@ describe("WorkBuddy clean API key wrapper", () => {
     assert.ok(chatCall.headers.get("user-agent")?.startsWith("WorkBuddy/"))
     assert.equal(chatCall.headers.get("authorization"), `Bearer ${key}`)
     assert.equal(chatCall.headers.has("x-api-key"), false)
-  })
-
-  test("OAuth accounts remain untouched by API key wrapper", async () => {
-    const calls = recordFetch((url) => (url.endsWith("/v3/config") ? CONFIG_OK() : SSE_OK()))
-    const hooks = await WorkBuddyAuthPlugin({ client: {} })
-    const opts = await hooks.auth.loader(async () => ({
-      type: "oauth",
-      access: "oauth-tok",
-      refresh: "oauth-ref",
-      uid: "u1",
-      expires: Date.now() + 3600_000,
-    }))
-
-    await opts.fetch("https://copilot.tencent.com/v2/chat/completions", {
-      method: "POST",
-      body: JSON.stringify({ model: "glm-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
-    })
-
-    const chatCall = calls.find((c) => c.url.endsWith("/chat/completions"))
-    assert.equal(chatCall.headers.get("authorization"), "Bearer oauth-tok")
-    assert.equal(chatCall.headers.get("x-product"), "SaaS")
-    assert.equal(chatCall.headers.get("content-encoding"), "gzip")
   })
 
   test("opencode2.mjs loads cleanly through wrapped opencode.mjs", () => {

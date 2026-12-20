@@ -3,19 +3,21 @@
 // Keeps upstream index.mjs and opencode2.mjs 100% untouched so upstream updates
 // can be synced cleanly without merge conflicts.
 //
-// In API key mode (auth.type === "api"):
+// Registers independent API-only providers (workbuddy-api / workbuddy-ai-api)
+// so this plugin can coexist side-by-side with @magpie-community/opencode-workbuddy-auth:
 // - Uses all endpoints defined by upstream (copilot.tencent.com / www.workbuddy.ai).
+// - Exposes only API key sign-in (no OAuth/desktop/usage/check-in/import hooks).
 // - Allows any API key prefix to fetch the live model list from /v3/config
 //   (upstream restricts remoteConfig to ck_/pt_ prefixes).
 // - Strips WorkBuddy client/spoof headers and sends plain Authorization: Bearer <key>.
 // - Decompresses upstream gzipped chat bodies back into plain UTF-8 JSON.
-// - Does not take over usage, check-in (upstream already short-circuits API keys),
-//   or speech models (filtered out from model lists).
+// - Filters out speech models (workbuddy-tts / workbuddy-transcribe).
 
 import { AsyncLocalStorage } from "node:async_hooks"
 import { gunzipSync } from "node:zlib"
 
 const SPEECH_MODELS = new Set(["workbuddy-tts", "workbuddy-transcribe"])
+const OMITTED_OPTIONS = new Set(["cn_flash_estimate"])
 const REMOTE_CONFIG_PREFIX = /^(ck_|pt_)/
 const WRAPPED_FETCH = Symbol.for("workbuddyplugin.apiKeyFetchWrapped")
 
@@ -116,36 +118,73 @@ function stripSpeechModels(models) {
   return out
 }
 
-function prioritizeApiKeyMethod(methods) {
-  if (!Array.isArray(methods)) return methods
-  const api = methods.filter((m) => m?.type === "api")
-  const rest = methods.filter((m) => m?.type !== "api")
-  return [...api, ...rest]
+function apiKeyMethodsOnly(methods) {
+  if (!Array.isArray(methods)) return []
+  return methods.filter((m) => m?.type === "api")
 }
 
-export function withApiKeyMode(upstreamPlugin) {
-  return async function wrappedPlugin(input, options) {
-    const hooks = (await upstreamPlugin(input, options)) ?? {}
-    const providerId = hooks.provider?.id ?? hooks.auth?.provider
+function filterOptions(options) {
+  if (!Array.isArray(options)) return undefined
+  const out = options.filter((o) => !OMITTED_OPTIONS.has(o?.key))
+  return out.length ? out : undefined
+}
 
-    const wrapped = { ...hooks }
+export function withApiKeyMode(upstreamPlugin, { id: targetId, name: targetName, upstreamId } = {}) {
+  return async function wrappedPlugin(input, options) {
+    const mappedInput =
+      targetId && upstreamId && input?.magpie?.option
+        ? {
+            ...input,
+            magpie: {
+              ...input.magpie,
+              option: (pid, key) => input.magpie.option(pid === upstreamId ? targetId : pid, key),
+            },
+          }
+        : input
+
+    const hooks = (await upstreamPlugin(mappedInput, options)) ?? {}
+    const origId = upstreamId ?? hooks.provider?.id ?? hooks.auth?.provider
+    const providerId = targetId ?? origId
+
+    const wrapped = {}
 
     if (typeof hooks.config === "function") {
       wrapped.config = async (config) => {
-        await hooks.config(config)
-        const entry = providerId ? config?.provider?.[providerId] : null
-        if (entry?.models) entry.models = stripSpeechModels(entry.models)
+        config.provider ??= {}
+        const existing = config.provider[providerId] ? { ...config.provider[providerId] } : {}
+        const staged = { provider: { [origId]: existing } }
+        await hooks.config(staged)
+        const entry = staged.provider?.[origId]
+        if (entry) {
+          if (targetName) entry.name = targetName
+          if (entry.models) entry.models = stripSpeechModels(entry.models)
+          config.provider[providerId] = entry
+        }
+      }
+    }
+
+    if (typeof hooks["chat.headers"] === "function") {
+      wrapped["chat.headers"] = async (inArg, outArg) => {
+        const currentId = inArg?.model?.providerID ?? inArg?.provider?.info?.id
+        if (currentId !== providerId) return
+        const remapped = {
+          ...inArg,
+          ...(inArg?.model ? { model: { ...inArg.model, providerID: origId } } : {}),
+          ...(inArg?.provider
+            ? { provider: { ...inArg.provider, info: { ...(inArg.provider.info ?? {}), id: origId } } }
+            : {}),
+        }
+        return hooks["chat.headers"](remapped, outArg)
       }
     }
 
     if (hooks.provider && typeof hooks.provider.models === "function") {
       wrapped.provider = {
-        ...hooks.provider,
+        id: providerId,
+        ...(targetName ? { name: targetName } : {}),
         async models(provider, ctx = {}) {
           const auth = ctx?.auth
-          if (auth?.type !== "api") {
-            return hooks.provider.models(provider, ctx)
-          }
+          if (auth?.type !== "api") return stripSpeechModels(provider?.models)
           const rawKey = typeof auth.key === "string" ? auth.key.trim() : ""
           if (!rawKey) return stripSpeechModels(provider?.models)
           ensureFetchWrapped()
@@ -159,17 +198,17 @@ export function withApiKeyMode(upstreamPlugin) {
     }
 
     if (hooks.auth) {
+      const opts = filterOptions(hooks.auth.options)
       wrapped.auth = {
-        ...hooks.auth,
-        methods: prioritizeApiKeyMethod(hooks.auth.methods),
+        provider: providerId,
+        methods: apiKeyMethodsOnly(hooks.auth.methods),
+        ...(opts ? { options: opts } : {}),
       }
 
       if (typeof hooks.auth.loader === "function") {
         wrapped.auth.loader = async (getAuth, provider) => {
           const auth = await getAuth()
-          if (auth?.type !== "api") {
-            return hooks.auth.loader(getAuth, provider)
-          }
+          if (auth?.type !== "api") return {}
 
           const wrappedGetAuth = async () => withUpstreamKeyPrefix(await getAuth())
           const loaded = (await hooks.auth.loader(wrappedGetAuth, provider)) ?? {}
@@ -180,10 +219,12 @@ export function withApiKeyMode(upstreamPlugin) {
             async fetch(reqInput, reqInit) {
               const latest = await getAuth()
               if (latest?.type !== "api") {
-                return loaded.fetch(reqInput, reqInit)
+                throw new Error(`${targetName ?? providerId} requires an API key`)
               }
               const rawKey = typeof latest.key === "string" ? latest.key.trim() : ""
-              if (!rawKey) return loaded.fetch(reqInput, reqInit)
+              if (!rawKey) {
+                throw new Error(`${targetName ?? providerId} API key is empty`)
+              }
               ensureFetchWrapped()
               return requestContext.run(
                 { key: rawKey, keepUA: keepUserAgent() },
