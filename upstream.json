@@ -2,7 +2,7 @@
   "repository": "magpie-community/plugins",
   "branch": "main",
   "directory": "packages/workbuddy",
-  "version": "0.2.95",
-  "commit": "dc6d9b75a13723b66abfd7e567260444dfa57be5",
-  "syncedAt": "2026-12-30T01:46:35.085Z"
+  "version": "0.2.102",
+  "commit": "c7f70fb165bab3d94eacd4c2c1ffb1a9fede2ab6",
+  "syncedAt": "2026-12-31T01:30:20.005Z"
 }
